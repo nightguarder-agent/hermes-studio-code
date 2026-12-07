@@ -1,6 +1,7 @@
 # Whitelist: ship only the built bundles and the manifest's own files.
 **
 !dist/extension.js
+!dist/acpRelay.js
 !dist/webview/webview.js
 !dist/webview/webview.css
 !dist/webview/assets/**
