@@ -13,6 +13,60 @@ import "./app.css";
 
 onHostMessage((msg) => chat.apply(msg));
 
+// VS Code can swallow clipboard keybindings before a webview handles them, so
+// selecting message text and pressing Cmd/Ctrl+C does nothing. Handle the common
+// clipboard shortcuts explicitly.
+window.addEventListener("keydown", (e) => {
+  const mod = e.metaKey || e.ctrlKey;
+  if (!mod || e.altKey) return;
+  const key = e.key.toLowerCase();
+  if (key !== "c" && key !== "a" && key !== "x") return;
+
+  const target = e.target;
+  const field =
+    target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement ? target : null;
+
+  if (key === "a") {
+    if (field) {
+      e.preventDefault();
+      field.select();
+      return;
+    }
+    if (target instanceof HTMLElement && target.isContentEditable) return;
+    e.preventDefault();
+    document.execCommand("selectAll");
+    return;
+  }
+
+  // Copy/cut: prefer the field's own selection, then the page selection.
+  if (field) {
+    const start = field.selectionStart ?? 0;
+    const end = field.selectionEnd ?? 0;
+    if (start === end) return;
+    const text = field.value.slice(start, end);
+    if (key === "x" && !field.readOnly && !field.disabled) {
+      // Cut inside an editable field: keep native editing/undo behavior.
+      e.preventDefault();
+      document.execCommand("cut");
+      return;
+    }
+    e.preventDefault();
+    void navigator.clipboard.writeText(text).catch(() => {
+      document.execCommand("copy");
+    });
+    return;
+  }
+
+  if (target instanceof HTMLElement && target.isContentEditable) return;
+
+  const text = window.getSelection()?.toString();
+  if (!text) return;
+  e.preventDefault();
+  void navigator.clipboard.writeText(text).catch(() => {
+    document.execCommand("copy");
+  });
+});
+
 const target = document.getElementById("app");
 if (!target) throw new Error("Hermes Studio: #app element missing from the webview HTML");
 mount(App, { target });
