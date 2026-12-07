@@ -20,14 +20,28 @@ import * as net from "node:net";
 const args = process.argv.slice(2);
 const socketIdx = args.indexOf("--socket");
 const sepIdx = args.indexOf("--");
+const logIdx = args.indexOf("--log");
 if (socketIdx < 0 || !args[socketIdx + 1] || sepIdx < 0 || !args[sepIdx + 1]) {
-  console.error("usage: acpRelay --socket <path> -- <command> [args...]");
+  console.error("usage: acpRelay --socket <path> [--log <path>] -- <command> [args...]");
   process.exit(2);
 }
 const socketPath = args[socketIdx + 1]!;
+const logPath = logIdx >= 0 ? args[logIdx + 1] : undefined;
 const command = args[sepIdx + 1]!;
 const commandArgs = args.slice(sepIdx + 2);
 const cwd = process.cwd();
+
+function log(msg: string): void {
+  const line = `[${new Date().toISOString()}] ${msg}\n`;
+  try {
+    if (logPath) fs.appendFileSync(logPath, line);
+  } catch {
+    // best-effort
+  }
+}
+
+log(`relay starting pid=${process.pid} socket=${socketPath} cmd=${command} args=${JSON.stringify(commandArgs)}`);
+log(`execPath=${process.execPath} ELECTRON_RUN_AS_NODE=${process.env.ELECTRON_RUN_AS_NODE ?? ""}`);
 
 const MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 const IDLE_EXIT_MS = 6 * 60 * 60 * 1000; // 6 h with no client; long tasks can run in the background
@@ -67,14 +81,19 @@ function pushBuffer(chunk: Buffer): void {
 
 try { fs.unlinkSync(socketPath); } catch {}
 
+// Do not leak ELECTRON_RUN_AS_NODE into the Hermes process.
+const childEnv = { ...process.env };
+delete childEnv.ELECTRON_RUN_AS_NODE;
+
 const child = spawn(command, commandArgs, {
   cwd,
-  env: process.env,
+  env: childEnv,
   stdio: ["pipe", "pipe", "pipe"],
   shell: false,
 });
 
-child.on("error", () => {
+child.on("error", (err) => {
+  log(`child spawn error: ${err.message}`);
   try { fs.unlinkSync(socketPath); } catch {}
   process.exit(1);
 });
@@ -88,11 +107,16 @@ child.stdout?.on("data", (chunk: Buffer) => {
   }
 });
 
-child.stderr?.on("data", () => {
-  // stderr is not part of ACP; drop. (Extension logs its own side.)
+child.stderr?.on("data", (chunk: Buffer) => {
+  // stderr is not part of ACP; keep a small tail for diagnostics.
+  try {
+    const msg = chunk.toString("utf8").trim();
+    if (msg) log(`hermes stderr: ${msg.slice(0, 500)}`);
+  } catch {}
 });
 
-child.on("exit", () => {
+child.on("exit", (code, signal) => {
+  log(`child exited code=${code ?? "null"} signal=${signal ?? "null"}`);
   try { client?.destroy(); } catch {}
   try { fs.unlinkSync(socketPath); } catch {}
   process.exit(0);
@@ -131,15 +155,16 @@ const server = net.createServer((socket) => {
   socket.on("error", onGone);
 });
 
-server.on("error", () => {
+server.on("error", (err) => {
+  log(`server error: ${err.message}`);
   try { child.kill(); } catch {}
   try { fs.unlinkSync(socketPath); } catch {}
   process.exit(1);
 });
 
 server.listen(socketPath, () => {
-  // Signal readiness to parent (who spawned us) via stdout isn't possible since
-  // stdout is not a pipe we own for signaling; the socket file existing is the signal.
+  log(`listening on ${socketPath}`);
+  // The socket file existing is the readiness signal for the extension.
   armIdle();
 });
 

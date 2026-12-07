@@ -2,7 +2,7 @@
 // src/host/chatController.ts (lifecycle, turns) and src/logic/* (pure rules).
 
 import { spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
@@ -119,6 +119,11 @@ export function activate(context: vscode.ExtensionContext): void {
       };
     }
 
+    // Stale saved backend (socket dead/missing) — clear it so we don't keep trying.
+    if (saved) {
+      log(`[ext] stale backend record found (socket not alive), starting fresh`);
+    }
+
     const relayJs = join(__dirname, "acpRelay.js");
     if (!existsSync(relayJs)) return { ok: false, message: `Missing ${relayJs}; rebuild the extension.` };
 
@@ -126,22 +131,49 @@ export function activate(context: vscode.ExtensionContext): void {
       tmpdir(),
       `hermes-studio-${process.getuid?.() ?? "u"}-${Buffer.from(folder.path).toString("hex").slice(0, 16)}.sock`,
     );
+    // Remove stale socket file so the relay can bind cleanly.
+    try { await import("node:fs/promises").then((fsp) => fsp.unlink(socketPath)); } catch {}
+
+    const logPath = join(backendDir, "relay.log");
+    try { mkdirSync(backendDir, { recursive: true }); } catch {}
+    try { await import("node:fs/promises").then((fsp) => fsp.writeFile(logPath, "")); } catch {}
+
     const env = buildChildEnv(process.env);
-    const relay = spawn(process.execPath, [relayJs, "--socket", socketPath, "--", r.command, "acp"], {
+    const relayEnv = { ...env, ELECTRON_RUN_AS_NODE: "1" };
+    const relay = spawn(process.execPath, [relayJs, "--socket", socketPath, "--log", logPath, "--", r.command, "acp"], {
       cwd: folder.path,
-      env,
+      env: relayEnv,
       detached: true,
       stdio: "ignore",
     });
     relay.unref();
-    relay.on("error", (e) => log(`[ext] relay spawn error: ${e.message}`));
+    let spawnError: string | undefined;
+    relay.on("error", (e) => {
+      spawnError = e.message;
+      log(`[ext] relay spawn error: ${e.message}`);
+    });
 
     // Wait for the socket file to appear (the relay creates it on listen).
+    let alive = false;
     for (let i = 0; i < 50; i++) {
-      if (existsSync(socketPath) && await socketAlive(socketPath)) break;
+      if (spawnError) break;
+      if (existsSync(socketPath) && await socketAlive(socketPath)) {
+        alive = true;
+        break;
+      }
       await new Promise((r2) => setTimeout(r2, 100));
     }
-    if (!existsSync(socketPath)) return { ok: false, message: "Hermes backend relay did not start." };
+
+    if (!alive) {
+      let detail = spawnError ? `spawn error: ${spawnError}` : "socket did not become ready";
+      try {
+        const tail = (await import("node:fs/promises")).readFile(logPath, "utf8");
+        const logTail = (await tail).trim().split("\n").slice(-8).join(" | ");
+        if (logTail) detail += `; relay log: ${logTail}`;
+      } catch {}
+      log(`[ext] relay failed to start: ${detail}`);
+      return { ok: false, message: `Hermes backend relay did not start (${detail}). See ${logPath}` };
+    }
 
     activeBackend = {
       socketPath,
