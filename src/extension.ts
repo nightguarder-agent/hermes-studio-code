@@ -1,9 +1,10 @@
 // Hermes Studio — entry point. Glue only: every decision lives in
 // src/host/chatController.ts (lifecycle, turns) and src/logic/* (pure rules).
 
-import { statSync } from "node:fs";
-import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
+import { spawn } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 
 import * as vscode from "vscode";
 
@@ -18,9 +19,10 @@ import { parseContextReport } from "./logic/contextInfo";
 import { mentionsSkill } from "./logic/skills";
 import { buildChildEnv } from "./logic/env";
 import { resolveHermes } from "./logic/resolve";
-import { ChatController } from "./host/chatController";
+import { ChatController, type Launch } from "./host/chatController";
 import { ChatViewProvider } from "./host/chatViewProvider";
 import { HermesClient } from "./host/hermesClient";
+import { loadBackend, saveBackend, socketAlive, type SavedBackend } from "./host/backendStore";
 import { DIFF_SCHEME, DiffDocuments, openDiff } from "./host/diffDocuments";
 import { hermesHome } from "./host/hermesHome";
 import { HermesPanels } from "./host/panels";
@@ -50,6 +52,7 @@ let controller: ChatController | undefined;
  * must outlive it: deactivate() disposes it after the shutdown finishes.
  */
 let output: vscode.OutputChannel | undefined;
+let activeBackend: SavedBackend | undefined;
 
 function isFile(p: string): boolean {
   try {
@@ -92,6 +95,79 @@ export function activate(context: vscode.ExtensionContext): void {
   const log = (line: string) => write(`${stamp()} ${line}`);
   const diffDocs = new DiffDocuments();
 
+  // ── persistent ACP backend ────────────────────────────────────────────────
+  // Hermes runs behind a detached stdio<->socket relay. A VSCodium reload kills
+  // the extension host but not the relay/Hermes process; on the next activation
+  // we reconnect to the same socket and resume the same ACP session.
+  const backendDir = context.globalStorageUri.fsPath;
+
+  async function getOrStartBackend(folder: { path: string; name: string }): Promise<Launch & { socketPath?: string }> {
+    const r = resolveNow();
+    if (!r.ok) return { ok: false, message: r.message };
+
+    const saved = await loadBackend(backendDir);
+    if (saved && saved.folderPath === folder.path && await socketAlive(saved.socketPath)) {
+      log(`[ext] reconnecting to persistent backend at ${saved.socketPath}`);
+      activeBackend = saved;
+      return {
+        ok: true,
+        command: r.command,
+        args: ["acp"],
+        env: { ...buildChildEnv(process.env), HERMES_STUDIO_SOCKET: saved.socketPath },
+        socketPath: saved.socketPath,
+        resumeSessionId: saved.sessionId,
+      };
+    }
+
+    const relayJs = join(__dirname, "acpRelay.js");
+    if (!existsSync(relayJs)) return { ok: false, message: `Missing ${relayJs}; rebuild the extension.` };
+
+    const socketPath = join(
+      tmpdir(),
+      `hermes-studio-${process.getuid?.() ?? "u"}-${Buffer.from(folder.path).toString("hex").slice(0, 16)}.sock`,
+    );
+    const env = buildChildEnv(process.env);
+    const relay = spawn(process.execPath, [relayJs, "--socket", socketPath, "--", r.command, "acp"], {
+      cwd: folder.path,
+      env,
+      detached: true,
+      stdio: "ignore",
+    });
+    relay.unref();
+    relay.on("error", (e) => log(`[ext] relay spawn error: ${e.message}`));
+
+    // Wait for the socket file to appear (the relay creates it on listen).
+    for (let i = 0; i < 50; i++) {
+      if (existsSync(socketPath) && await socketAlive(socketPath)) break;
+      await new Promise((r2) => setTimeout(r2, 100));
+    }
+    if (!existsSync(socketPath)) return { ok: false, message: "Hermes backend relay did not start." };
+
+    activeBackend = {
+      socketPath,
+      relayPid: relay.pid,
+      cwd: folder.path,
+      folderPath: folder.path,
+      savedAt: new Date().toISOString(),
+    };
+    await saveBackend(backendDir, activeBackend);
+    log(`[ext] started persistent Hermes backend relay (pid=${relay.pid}) at ${socketPath}`);
+    return {
+      ok: true,
+      command: r.command,
+      args: ["acp"],
+      env: { ...env, HERMES_STUDIO_SOCKET: socketPath },
+      socketPath,
+    };
+  }
+
+  /** Explicit New chat / Restart must not resume the old session on reload. */
+  function forgetResumeSession(): void {
+    if (!activeBackend?.sessionId) return;
+    activeBackend = { ...activeBackend, sessionId: undefined, savedAt: new Date().toISOString() };
+    void saveBackend(backendDir, activeBackend).catch(() => undefined);
+  }
+
   let provider: ChatViewProvider | undefined;
   // Made after the provider (it counts on the view); callbacks only run later.
   let notifier: Notifier | undefined;
@@ -104,12 +180,13 @@ export function activate(context: vscode.ExtensionContext): void {
       return f && f.uri.scheme === "file" ? { path: f.uri.fsPath, name: f.name } : undefined;
     },
     launch: () => {
-      const r = resolveNow();
-      if (!r.ok) return { ok: false, message: r.message };
-      log(`[ext] using ${r.command} (found via ${r.via})`);
-      return { ok: true, command: r.command, args: ["acp"], env: buildChildEnv(process.env) };
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      if (!folder || folder.uri.scheme !== "file") {
+        return { ok: false, message: "Open a folder to chat with Hermes." };
+      }
+      return getOrStartBackend({ path: folder.uri.fsPath, name: folder.name });
     },
-    createClient: (o) => new HermesClient(o),
+    createClient: (o) => new HermesClient({ ...o, socketPath: o.socketPath, persistent: Boolean(o.socketPath) }),
     trace: () => machineSetting("trace") === true,
     log,
     onStderrLine: (line) => write(`${stamp()} [hermes] ${line}`),
@@ -175,6 +252,18 @@ export function activate(context: vscode.ExtensionContext): void {
     now: () => Date.now(),
   });
   controller = ctl;
+
+  // Persist the live session id so a reload can resume the same session
+  // instead of creating a fresh one and interrupting the running turn.
+  const unsubscribeSession = ctl.onChange((_ops, model) => {
+    const id = model.meta.sessionId ?? undefined;
+    if (!activeBackend || activeBackend.sessionId === id) return;
+    activeBackend = { ...activeBackend, sessionId: id, savedAt: new Date().toISOString() };
+    void saveBackend(backendDir, activeBackend).catch((e) =>
+      log(`[ext] could not save backend session id: ${String(e)}`),
+    );
+  });
+  context.subscriptions.push({ dispose: unsubscribeSession });
 
   const sessions = new SessionListService(
     (cursor) => ctl.listSessions(cursor),
@@ -354,6 +443,7 @@ export function activate(context: vscode.ExtensionContext): void {
         void ctl.stop();
         break;
       case "newChat":
+        forgetResumeSession();
         void ctl.newChat();
         break;
       case "action":
@@ -583,6 +673,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("hermesStudio.newChat", () => {
       // From the side bar's title bar while the chat is in a background tab
       // (or from the Command Palette): show the new chat.
+      forgetResumeSession();
       if (!provider?.visible) void provider?.reveal();
       return ctl.newChat();
     }),
@@ -593,7 +684,10 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("hermesStudio.showSkillChanges", () =>
       vscode.commands.executeCommand("hermesStudio.panels.history"),
     ),
-    vscode.commands.registerCommand("hermesStudio.restart", () => ctl.restart()),
+    vscode.commands.registerCommand("hermesStudio.restart", () => {
+      forgetResumeSession();
+      return ctl.restart();
+    }),
     vscode.commands.registerCommand("hermesStudio.showLog", () => out.show(true)),
     // After fixing the path (or installing Hermes), retry without making the
     // user find the ↻ button. Only from a state that is waiting for a fix: a

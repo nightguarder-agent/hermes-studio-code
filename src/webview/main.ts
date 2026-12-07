@@ -13,14 +13,52 @@ import "./app.css";
 
 onHostMessage((msg) => chat.apply(msg));
 
-// VS Code can swallow clipboard keybindings before a webview handles them, so
-// selecting message text and pressing Cmd/Ctrl+C does nothing. Handle the common
-// clipboard shortcuts explicitly.
+// VS Code webviews can swallow clipboard keybindings or fail to copy the DOM
+// selection. Handle both the keydown (shortcut) and the copy/cut events so
+// selecting message text and pressing Cmd/Ctrl+C works reliably.
+function selectedText(target: EventTarget | null): string {
+  if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+    const start = target.selectionStart ?? 0;
+    const end = target.selectionEnd ?? 0;
+    return start === end ? "" : target.value.slice(start, end);
+  }
+  return window.getSelection()?.toString() ?? "";
+}
+
+document.addEventListener("copy", (e) => {
+  if (!e.clipboardData || e.defaultPrevented) return;
+  const text = selectedText(e.target);
+  if (!text) return;
+  e.preventDefault();
+  e.clipboardData.setData("text/plain", text);
+});
+
+document.addEventListener("cut", (e) => {
+  if (!e.clipboardData || e.defaultPrevented) return;
+  const target = e.target;
+  if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+    const start = target.selectionStart ?? 0;
+    const end = target.selectionEnd ?? 0;
+    if (start === end || target.readOnly || target.disabled) return;
+    const text = target.value.slice(start, end);
+    e.preventDefault();
+    e.clipboardData.setData("text/plain", text);
+    // Preserve native undo behavior for editable fields.
+    target.setRangeText("", start, end, "end");
+    target.dispatchEvent(new Event("input", { bubbles: true }));
+    return;
+  }
+  const text = window.getSelection()?.toString();
+  if (!text) return;
+  e.preventDefault();
+  e.clipboardData.setData("text/plain", text);
+});
+
 window.addEventListener("keydown", (e) => {
   const mod = e.metaKey || e.ctrlKey;
   if (!mod || e.altKey) return;
-  const key = e.key.toLowerCase();
-  if (key !== "c" && key !== "a" && key !== "x") return;
+  const key = (typeof e.key === "string" ? e.key : "").toLowerCase();
+  if (key !== "a" && key !== "c" && key !== "x") return;
 
   const target = e.target;
   const field =
@@ -38,33 +76,23 @@ window.addEventListener("keydown", (e) => {
     return;
   }
 
-  // Copy/cut: prefer the field's own selection, then the page selection.
-  if (field) {
-    const start = field.selectionStart ?? 0;
-    const end = field.selectionEnd ?? 0;
-    if (start === end) return;
-    const text = field.value.slice(start, end);
-    if (key === "x" && !field.readOnly && !field.disabled) {
-      // Cut inside an editable field: keep native editing/undo behavior.
-      e.preventDefault();
-      document.execCommand("cut");
-      return;
-    }
+  // Fallback for environments where the keydown arrives but the copy/cut
+  // command is not executed by default.
+  const text = selectedText(target);
+  if (!text) return;
+  if (key === "x" && (field ? field.readOnly || field.disabled : true)) {
+    // Read-only content: treat cut as copy.
     e.preventDefault();
-    void navigator.clipboard.writeText(text).catch(() => {
-      document.execCommand("copy");
-    });
+    if (!document.execCommand("copy")) {
+      void navigator.clipboard?.writeText(text);
+    }
     return;
   }
-
-  if (target instanceof HTMLElement && target.isContentEditable) return;
-
-  const text = window.getSelection()?.toString();
-  if (!text) return;
   e.preventDefault();
-  void navigator.clipboard.writeText(text).catch(() => {
-    document.execCommand("copy");
-  });
+  const cmd = key === "x" ? "cut" : "copy";
+  if (!document.execCommand(cmd)) {
+    void navigator.clipboard?.writeText(text);
+  }
 });
 
 const target = document.getElementById("app");

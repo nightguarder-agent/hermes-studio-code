@@ -68,14 +68,23 @@ import type { ExitInfo, HermesClient, HermesClientOptions } from "./hermesClient
 import { Mutex } from "./mutex";
 
 export type Launch =
-  | { ok: true; command: string; args: string[]; env: Record<string, string> }
+  | {
+      ok: true;
+      command: string;
+      args: string[];
+      env: Record<string, string>;
+      /** Connect to a persistent backend instead of spawning a new process. */
+      socketPath?: string;
+      /** Resume this ACP session instead of creating a new one. */
+      resumeSessionId?: string;
+    }
   | { ok: false; message: string };
 
 export interface ControllerDeps {
   /** The workspace folder the session is bound to. */
   folder(): { path: string; name: string } | undefined;
-  /** How to start Hermes right now (resolver + env), or why it cannot start. */
-  launch(): Launch;
+  /** How to start Hermes right now (resolver + env), or why it cannot start. May be async when a persistent backend is involved. */
+  launch(): Launch | Promise<Launch>;
   createClient(opts: HermesClientOptions): HermesClient;
   trace(): boolean;
   log(line: string): void;
@@ -225,6 +234,8 @@ export class ChatController {
    *  for them too, or VS Code tears the host down before their tree-kill runs. */
   private readonly retiring = new Set<HermesClient>();
   private session?: Session;
+  /** Session id to resume on reconnect (captured from launch, consumed by openSession). */
+  private pendingResumeSessionId?: string;
   private pendingSession?: { clientId: number; buffered: { sessionId: string; update: unknown }[] };
   private loading?: Loading;
   /** Titles from the last session lists, shown while a session reopens (its
@@ -987,7 +998,11 @@ export class ChatController {
     );
     this.pendingSession = { clientId: client.id, buffered: [] };
     try {
-      const res = await client.newSession(folder.path);
+      const resumeId = this.pendingResumeSessionId;
+      this.pendingResumeSessionId = undefined;
+      const res = resumeId
+        ? (await client.loadSession(folder.path, resumeId)) ?? (await client.newSession(folder.path))
+        : await client.newSession(folder.path);
       if (this.client !== client) throw new Error("Hermes restarted");
       const session = { id: res.sessionId, clientId: client.id };
       const buffered = this.pendingSession?.buffered ?? [];
@@ -1025,11 +1040,12 @@ export class ChatController {
     if (this.autoStartBlocked) {
       throw new Error("Hermes stopped repeatedly. Press Restart to try again.");
     }
-    const launch = this.deps.launch();
+    const launch = await this.deps.launch();
     if (!launch.ok) {
       this.setConnection({ state: "notFound", message: launch.message });
       throw new Error(launch.message);
     }
+    this.pendingResumeSessionId = launch.resumeSessionId;
     const client = this.createClient(launch, folder.path);
     this.client = client;
     this.setConnection({ state: "starting", detail: "Starting Hermes…" }, { folder: folder.name });
@@ -1056,6 +1072,8 @@ export class ChatController {
       cwd,
       env: launch.env,
       trace: this.deps.trace(),
+      socketPath: launch.socketPath,
+      persistent: Boolean(launch.socketPath),
       log: (l) => this.deps.log(l),
       onStderrLine: (l) => this.deps.onStderrLine(l),
       onSessionUpdate: (p) => this.handleUpdate(client, p.sessionId, p.update),
