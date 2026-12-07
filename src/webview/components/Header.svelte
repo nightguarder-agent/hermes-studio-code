@@ -52,6 +52,20 @@
         <span class="truncate text-small text-muted">{meta.folder ?? "No folder open"}</span>
       {/if}
     </button>
+    <!-- The host also offers New chat in its title bar, but that bar moves with
+         the chat and can hide its actions behind an overflow. Keep one here, next
+         to the chat itself, so it is always one click away in every placement. -->
+    <button
+      type="button"
+      class="-my-1 flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted hover:bg-hover hover:text-fg"
+      title="New chat"
+      aria-label="New chat"
+      onclick={() => post({ type: "newChat" })}
+    >
+      <svg class="size-4" viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M8 3.5v9M3.5 8h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+      </svg>
+    </button>
     <!-- Working gets a filled pill: it is the one state that changes while you
          watch. Every other state is a dot and a word. Waiting on an approval
          overrides Working: Hermes is blocked on YOU. -->

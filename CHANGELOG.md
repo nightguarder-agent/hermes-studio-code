@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.6.1] - 2026-12-07
+
+Copy from the chat again, keep a chat running across a window reload, and New chat
+where you look for it.
+
+### Fixed
+
+- **Selected text copies to the clipboard again.** A webview can swallow the copy
+  shortcut; the chat now handles Copy and Cut itself, for messages and for the
+  composer.
+- **A chat keeps running when the window reloads.** Hermes now runs behind a small
+  relay process the extension reconnects to, so reloading the window no longer
+  stops the turn; the extension picks the chat up where it was.
+- **New chat is always one click away.** The title-bar `+` is still there, but it
+  moves with the chat and can hide behind an overflow. The chat header now has its
+  own New chat button in every placement, side bar or editor tab.
+
 ## [0.6.0] - 2026-10-14
 
 A warning before you hit a usage limit, and compressed chats that read better.
