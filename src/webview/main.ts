@@ -9,6 +9,7 @@ import { mount } from "svelte";
 import App from "./App.svelte";
 import { chat } from "$lib/chat.svelte";
 import { onHostMessage, post } from "$lib/vscode";
+import { cutEventAction, keyAction, type ClipboardTarget } from "$shared/clipboard";
 import "./app.css";
 
 onHostMessage((msg) => chat.apply(msg));
@@ -16,6 +17,14 @@ onHostMessage((msg) => chat.apply(msg));
 // VS Code webviews can swallow clipboard keybindings or fail to copy the DOM
 // selection. Handle both the keydown (shortcut) and the copy/cut events so
 // selecting message text and pressing Cmd/Ctrl+C works reliably.
+function targetKind(target: EventTarget | null): ClipboardTarget {
+  if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+    return target.readOnly || target.disabled ? "read-only-field" : "editable-field";
+  }
+  if (target instanceof HTMLElement && target.isContentEditable) return "contenteditable";
+  return "page";
+}
+
 function selectedText(target: EventTarget | null): string {
   if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
     const start = target.selectionStart ?? 0;
@@ -35,21 +44,10 @@ document.addEventListener("copy", (e) => {
 
 document.addEventListener("cut", (e) => {
   if (!e.clipboardData || e.defaultPrevented) return;
-  const target = e.target;
-  if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
-    const start = target.selectionStart ?? 0;
-    const end = target.selectionEnd ?? 0;
-    if (start === end || target.readOnly || target.disabled) return;
-    const text = target.value.slice(start, end);
-    e.preventDefault();
-    e.clipboardData.setData("text/plain", text);
-    // Preserve native undo behavior for editable fields.
-    target.setRangeText("", start, end, "end");
-    target.dispatchEvent(new Event("input", { bubbles: true }));
-    return;
-  }
-  const text = window.getSelection()?.toString();
-  if (!text) return;
+  const text = selectedText(e.target);
+  // Never cancel a cut in an editable field: the browser's default both writes
+  // the clipboard and deletes the text, and it keeps the edit undoable.
+  if (cutEventAction(targetKind(e.target), text !== "") === "native") return;
   e.preventDefault();
   e.clipboardData.setData("text/plain", text);
 });
@@ -63,35 +61,32 @@ window.addEventListener("keydown", (e) => {
   const target = e.target;
   const field =
     target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement ? target : null;
-
-  if (key === "a") {
-    if (field) {
-      e.preventDefault();
-      field.select();
-      return;
-    }
-    if (target instanceof HTMLElement && target.isContentEditable) return;
-    e.preventDefault();
-    document.execCommand("selectAll");
-    return;
-  }
-
-  // Fallback for environments where the keydown arrives but the copy/cut
-  // command is not executed by default.
   const text = selectedText(target);
-  if (!text) return;
-  if (key === "x" && (field ? field.readOnly || field.disabled : true)) {
-    // Read-only content: treat cut as copy.
-    e.preventDefault();
-    if (!document.execCommand("copy")) {
-      void navigator.clipboard?.writeText(text);
-    }
-    return;
-  }
-  e.preventDefault();
-  const cmd = key === "x" ? "cut" : "copy";
-  if (!document.execCommand(cmd)) {
-    void navigator.clipboard?.writeText(text);
+
+  switch (keyAction(key, targetKind(target), text !== "")) {
+    case "ignore":
+      return;
+    case "select-field":
+      e.preventDefault();
+      field?.select();
+      return;
+    case "select-all":
+      e.preventDefault();
+      document.execCommand("selectAll");
+      return;
+    case "copy":
+      e.preventDefault();
+      if (!document.execCommand("copy")) {
+        void navigator.clipboard?.writeText(text).catch(() => undefined);
+      }
+      return;
+    case "cut":
+      // Native cut command: the browser records the edit on its undo stack.
+      e.preventDefault();
+      if (!document.execCommand("cut")) {
+        void navigator.clipboard?.writeText(text).catch(() => undefined);
+      }
+      return;
   }
 });
 

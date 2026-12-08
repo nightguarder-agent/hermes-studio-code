@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Cutting text in the composer keeps Undo working.** A cut in an editable field is
+  left to the browser instead of being deleted by hand, so Cmd/Ctrl+Z still restores it.
+- **New chat or Restart no longer loses the fresh session on reload.** Backend saves are
+  serialized, so the write that clears the old resume id cannot land after the write that
+  records the new session.
+
 ## [0.6.1] - 2026-12-07
 
 Copy from the chat again, keep a chat running across a window reload, and New chat
