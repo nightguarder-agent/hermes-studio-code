@@ -7,9 +7,12 @@ import type { ModelChoice } from "../../shared/chat";
 export interface ModelGroup {
   provider: string;
   items: ModelChoice[];
+  /** True for the pinned group the menu draws above the providers. */
+  favorites?: boolean;
 }
 
 const OTHER = "Other";
+const FAVORITES = "Favorites";
 
 function fold(s: string): string {
   return s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
@@ -36,6 +39,28 @@ export function groupModels(models: readonly ModelChoice[]): ModelGroup[] {
     groups.set(key, list);
   }
   return [...groups].map(([provider, items]) => ({ provider, items }));
+}
+
+/**
+ * The menu's groups: the pinned models first, then the providers in Hermes's
+ * order. A pinned model appears only in Favorites, never twice, so every id
+ * maps to exactly one row. `favoritesOnly` drops the provider groups entirely.
+ */
+export function orderModels(
+  models: readonly ModelChoice[],
+  favorites: readonly string[],
+  favoritesOnly = false,
+): ModelGroup[] {
+  const pinned = new Set(favorites);
+  const favoriteItems: ModelChoice[] = [];
+  const rest: ModelChoice[] = [];
+  for (const m of models) (pinned.has(m.id) ? favoriteItems : rest).push(m);
+  const groups: ModelGroup[] = [];
+  if (favoriteItems.length > 0) {
+    groups.push({ provider: FAVORITES, items: favoriteItems, favorites: true });
+  }
+  if (!favoritesOnly) groups.push(...groupModels(rest));
+  return groups;
 }
 
 /**

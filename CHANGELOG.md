@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Pin favorite models to the top of the picker.** The model menu has a star on every
+  row and a Favorites-only filter. Pinned models stay in one group above the providers,
+  are saved across windows, and `Alt+Enter` pins the highlighted model.
+
 ### Fixed
 
 - **Cutting text in the composer keeps Undo working.** A cut in an editable field is

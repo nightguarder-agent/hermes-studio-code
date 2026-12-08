@@ -43,6 +43,7 @@ import { SessionListService } from "./host/sessionList";
 import { Notifier } from "./host/notifier";
 import { WindowsToasts } from "./host/windowsToast";
 import type { PermissionItem } from "./shared/chat";
+import { sanitizeFavorites } from "./shared/favorites";
 
 let controller: ChatController | undefined;
 /**
@@ -205,6 +206,11 @@ export function activate(context: vscode.ExtensionContext): void {
   let notifier: Notifier | undefined;
   // Made after the provider (it posts to it); messages only arrive after activate.
   let panels: HermesPanels | undefined;
+
+  // User-wide favorites for the model menu. Kept in globalState, not the
+  // workspace: the same pinned models should follow you across folders.
+  const FAVORITES_KEY = "hermesStudio.favoriteModels";
+  let favorites = sanitizeFavorites(context.globalState.get(FAVORITES_KEY));
 
   const ctl = new ChatController({
     folder: () => {
@@ -515,6 +521,11 @@ export function activate(context: vscode.ExtensionContext): void {
       case "setMode":
         void ctl.setMode(m.modeId);
         break;
+      case "setFavorites":
+        favorites = sanitizeFavorites(m.ids);
+        void context.globalState.update(FAVORITES_KEY, favorites);
+        provider?.post({ type: "favorites", ids: favorites });
+        break;
       case "continueWith":
         void ctl.continueWith(m.modelId);
         break;
@@ -566,6 +577,7 @@ export function activate(context: vscode.ExtensionContext): void {
         // The provider sent the snapshot; the chips are ours to resend.
         provider?.post({ type: "context", items: attachments.chips, images: ctl.acceptsImages() });
         provider?.post({ type: "accountUsage", usage: accountUsage.snapshot });
+        provider?.post({ type: "favorites", ids: favorites });
         editorContext.republish();
         provider?.post({ type: "effort", effort: effort.snapshot });
         if (panels?.view) provider?.post({ type: "panels", view: panels.view });
