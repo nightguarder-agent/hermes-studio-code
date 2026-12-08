@@ -10,7 +10,7 @@ import {
   sessionSettings,
 } from "../src/logic/reducer";
 import { modeDescription, modeIcon, modeLabel } from "../src/webview/lib/format";
-import { filterModels, groupModels, stepIndex } from "../src/webview/lib/models";
+import { filterModels, groupModels, orderModels, stepIndex } from "../src/webview/lib/models";
 
 // Rows as Hermes 0.21.5 builds them (acp_adapter/model_catalog.py).
 const HERMES_MODELS = {
@@ -159,6 +159,39 @@ describe("model menu helpers", () => {
     expect(groupModels([{ id: "x:y", label: "y" }])[0]?.provider).toBe("Other");
   });
 
+  it("puts favorites first and never repeats a model", () => {
+    const groups = orderModels(choices, [
+      "anthropic:claude-sonnet-5",
+      "custom:ollama:qwen3:32b",
+    ]);
+    expect(groups[0]).toMatchObject({ provider: "Favorites", favorites: true });
+    expect(groups[0]?.items.map((m) => m.id)).toEqual([
+      "anthropic:claude-sonnet-5",
+      "custom:ollama:qwen3:32b",
+    ]);
+    // Their providers keep the rest, without the pinned rows.
+    expect(groups.slice(1).map((g) => [g.provider, g.items.map((m) => m.id)])).toEqual([
+      ["Anthropic", ["anthropic:claude-opus-5-5"]],
+      ["ChatGPT or Codex Subscription", ["openai-codex:gpt-6-astra"]],
+    ]);
+    // Every id is on exactly one row.
+    expect(groups.flatMap((g) => g.items)).toHaveLength(choices.length);
+  });
+
+  it("shows only favorites when the filter is on", () => {
+    expect(
+      orderModels(choices, ["openai-codex:gpt-6-astra"], true).map((g) => g.provider),
+    ).toEqual(["Favorites"]);
+    expect(orderModels(choices, [], true)).toEqual([]);
+  });
+
+  it("leaves the list as it was without favorites", () => {
+    const plain = groupModels(choices).map((g) => g.provider);
+    expect(orderModels(choices, []).map((g) => g.provider)).toEqual(plain);
+    // A favorite the backend no longer offers is ignored.
+    expect(orderModels(choices, ["gone:model"]).map((g) => g.provider)).toEqual(plain);
+  });
+
   it("steps through the list with wrap-around", () => {
     expect(stepIndex(-1, 1, 3)).toBe(0);
     expect(stepIndex(-1, -1, 3)).toBe(2);
@@ -190,5 +223,16 @@ describe("isWebviewToHost: setModel / setMode", () => {
     expect(isWebviewToHost({ type: "setModel" })).toBe(false);
     expect(isWebviewToHost({ type: "setModel", modelId: "" })).toBe(false);
     expect(isWebviewToHost({ type: "setMode", modeId: 3 })).toBe(false);
+  });
+});
+
+describe("isWebviewToHost: setFavorites", () => {
+  it("accepts a bounded list of ids and rejects garbage", () => {
+    expect(isWebviewToHost({ type: "setFavorites", ids: ["a:b"] })).toBe(true);
+    expect(isWebviewToHost({ type: "setFavorites", ids: [] })).toBe(true);
+    expect(isWebviewToHost({ type: "setFavorites" })).toBe(false);
+    expect(isWebviewToHost({ type: "setFavorites", ids: ["ok", 3] })).toBe(false);
+    expect(isWebviewToHost({ type: "setFavorites", ids: [""] })).toBe(false);
+    expect(isWebviewToHost({ type: "setFavorites", ids: new Array(201).fill("x:y") })).toBe(false);
   });
 });

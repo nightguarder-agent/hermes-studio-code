@@ -11,6 +11,7 @@
 // ~250 ms.
 
 import { type ChildProcess, execFile, spawn } from "node:child_process";
+import * as net from "node:net";
 import * as path from "node:path";
 import { Readable, Writable } from "node:stream";
 
@@ -65,6 +66,10 @@ export interface HermesClientOptions {
   newSessionTimeoutMs?: number;
   /** Overridable for tests. */
   platform?: string;
+  /** Connect to an existing ACP relay socket instead of spawning a process. */
+  socketPath?: string;
+  /** When true, shutdown() disconnects but does not kill the backend process. */
+  persistent?: boolean;
 }
 
 export interface ShutdownOptions {
@@ -88,6 +93,7 @@ const KILL_EXIT_MS = 700;
 export class HermesClient {
   readonly id = ++nextClientId;
   private child?: ChildProcess;
+  private socket?: net.Socket;
   private conn?: acp.ClientConnection;
   private startPromise?: Promise<acp.InitializeResponse>;
   private stopPromise?: Promise<void>;
@@ -108,9 +114,9 @@ export class HermesClient {
 
   constructor(private readonly opts: HermesClientOptions) {}
 
-  /** Process running, connected, and not shutting down. */
+  /** Process/connection running and not shutting down. */
   get alive(): boolean {
-    return this.child !== undefined && !this.exited && !this.connClosed && !this.stopping;
+    return (this.child !== undefined || this.socket !== undefined) && !this.exited && !this.connClosed && !this.stopping;
   }
 
   get isStopping(): boolean {
@@ -133,6 +139,9 @@ export class HermesClient {
 
   private async doStart(): Promise<acp.InitializeResponse> {
     const o = this.opts;
+    if (o.socketPath) {
+      return this.doConnectSocket(o.socketPath);
+    }
     this.say(`[ext] starting: "${o.command}" ${o.args.join(" ")}   (cwd: ${o.cwd})`);
 
     let child: ChildProcess;
@@ -191,26 +200,7 @@ export class HermesClient {
 
     if (!child.stdin || !child.stdout) throw new Error("Hermes started without stdio pipes");
 
-    const base = acp.ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout));
-    const tap = new TransformStream<acp.AnyMessage, acp.AnyMessage>({
-      transform: (msg, controller) => {
-        this.inbound(msg);
-        controller.enqueue(msg);
-      },
-    });
-    const stream: acp.Stream = {
-      writable: base.writable,
-      readable: base.readable.pipeThrough(tap),
-    };
-
-    const app = acp
-      .client({ name: CLIENT_INFO.name })
-      // Dispatched from the tap instead (raw, wire order, nothing dropped); the
-      // handler exists so the SDK does not treat the method as unhandled.
-      .onNotification("session/update", () => undefined)
-      .onRequest("session/request_permission", (ctx) => o.onPermissionRequest(ctx.params));
-    this.conn = app.connect(stream);
-    void this.conn.closed.then(() => this.onConnectionClosed());
+    this.attachConnection(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout));
 
     let init: acp.InitializeResponse;
     try {
@@ -238,6 +228,78 @@ export class HermesClient {
       `[ext] connected: ${init.agentInfo?.name ?? "agent"} ${init.agentInfo?.version ?? ""} (protocol ${init.protocolVersion})`,
     );
     return init;
+  }
+
+  private async doConnectSocket(socketPath: string): Promise<acp.InitializeResponse> {
+    const o = this.opts;
+    this.say(`[ext] connecting to existing Hermes backend: ${socketPath}`);
+    const socket = net.createConnection(socketPath);
+    this.socket = socket;
+    socket.on("error", (err) => this.say(`[ext] relay socket: ${err.message}`));
+
+    await new Promise<void>((resolve, reject) => {
+      socket.once("connect", resolve);
+      socket.once("error", reject);
+    });
+
+    this.exitPromise = new Promise<void>((resolve) => {
+      const done = () => {
+        if (this.exited) return resolve();
+        this.exited = true;
+        try {
+          this.conn?.close(new Error("Relay disconnected"));
+        } finally {
+          this.reportDown({ code: null, signal: null, expected: this.stopping });
+          resolve();
+        }
+      };
+      socket.once("close", done);
+      socket.once("end", done);
+    });
+
+    this.attachConnection(Writable.toWeb(socket), Readable.toWeb(socket));
+
+    const init = await withTimeout(
+      this.request("initialize", {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+        },
+        clientInfo: CLIENT_INFO,
+      }),
+      o.initializeTimeoutMs ?? 30_000,
+      "Hermes (initialize)",
+    );
+    this.initializeResult = init;
+    this.say(
+      `[ext] reconnected: ${init.agentInfo?.name ?? "agent"} ${init.agentInfo?.version ?? ""} (protocol ${init.protocolVersion})`,
+    );
+    return init;
+  }
+
+  private attachConnection(writable: WritableStream<Uint8Array>, readable: ReadableStream<Uint8Array>): void {
+    const o = this.opts;
+    const base = acp.ndJsonStream(writable, readable);
+    const tap = new TransformStream<acp.AnyMessage, acp.AnyMessage>({
+      transform: (msg, controller) => {
+        this.inbound(msg);
+        controller.enqueue(msg);
+      },
+    });
+    const stream: acp.Stream = {
+      writable: base.writable,
+      readable: base.readable.pipeThrough(tap),
+    };
+
+    const app = acp
+      .client({ name: CLIENT_INFO.name })
+      // Dispatched from the tap instead (raw, wire order, nothing dropped); the
+      // handler exists so the SDK does not treat the method as unhandled.
+      .onNotification("session/update", () => undefined)
+      .onRequest("session/request_permission", (ctx) => o.onPermissionRequest(ctx.params));
+    this.conn = app.connect(stream);
+    void this.conn.closed.then(() => this.onConnectionClosed());
   }
 
   /**
@@ -399,7 +461,8 @@ export class HermesClient {
   }
 
   /**
-   * Stop Hermes. Idempotent: a second call returns the first call's promise.
+   * Stop Hermes, or (in persistent/socket mode) detach without killing the
+   * backend. Idempotent: a second call returns the first call's promise.
    * Order matters (each step verified in review):
    *   1. cancel the running turn and wait until the cancel is WRITTEN,
    *   2. give the turn ≤ 1.5 s to settle as `cancelled`,
@@ -414,6 +477,15 @@ export class HermesClient {
 
   private async doShutdown(opts: ShutdownOptions): Promise<void> {
     this.stopping = true;
+
+    // Persistent backend: disconnect only. The detached relay keeps Hermes
+    // alive so a reload/restart can reconnect and resume the session.
+    if (this.socket || this.opts.persistent) {
+      try { this.socket?.destroy(); } catch {}
+      try { this.conn?.close(new Error("Client detached")); } catch {}
+      return;
+    }
+
     const child = this.child;
     if (!child || this.exited) return;
 

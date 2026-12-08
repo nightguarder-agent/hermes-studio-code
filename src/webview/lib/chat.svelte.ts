@@ -26,6 +26,7 @@ import type {
   SessionActionResult,
   SessionList,
 } from "$shared/protocol";
+import { toggleFavorite as toggleFavoriteId } from "$shared/favorites";
 import { takesDraft } from "./draft";
 import { isTab, type Tab } from "./panels";
 import { stoppedPromptTexts } from "./restore";
@@ -186,6 +187,15 @@ class ChatStore {
   background = $state.raw<BackgroundSession[]>([]);
   /** Subscription limits per provider slug, for the model menu. */
   accountUsage = $state.raw<AccountUsage>({ byProvider: {}, loading: [] });
+  /** Pinned model ids, as the host last sent them (user-wide). */
+  favorites = $state<string[]>([]);
+
+  /** The star in the model menu: optimistic, then the host stores and echoes. */
+  toggleFavorite(id: string): void {
+    const ids = toggleFavoriteId(this.favorites, id);
+    this.favorites = ids;
+    post({ type: "setFavorites", ids });
+  }
 
   /** Hermes's `/context` report for the context pop-up (null: not now). */
   contextInfo = $state.raw<{ info: ContextInfo | null; loading: boolean }>({
@@ -390,8 +400,14 @@ class ChatStore {
     post({ type: "draft", text: this.#draft, ...(this.#skill ? { skill: this.#skill } : {}) });
   }
 
-  focusComposer(): void {
-    this.#composer?.focus();
+  /** `atEnd`: put the caret after the text (a preset just filled the draft). */
+  focusComposer(atEnd = false): void {
+    const el = this.#composer;
+    if (!el) return;
+    el.focus();
+    if (atEnd && el instanceof HTMLTextAreaElement) {
+      el.setSelectionRange(el.value.length, el.value.length);
+    }
   }
 
   /** The composer's textarea registers itself so `focusComposer` can reach it
@@ -514,6 +530,11 @@ class ChatStore {
         break;
       case "accountUsage":
         if (msg.usage && typeof msg.usage.byProvider === "object") this.accountUsage = msg.usage;
+        break;
+      case "favorites":
+        if (Array.isArray(msg.ids)) {
+          this.favorites = msg.ids.filter((id): id is string => typeof id === "string");
+        }
         break;
       case "context":
         if (Array.isArray(msg.items)) this.context = { items: msg.items, images: msg.images };

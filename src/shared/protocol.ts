@@ -67,6 +67,8 @@ export type HostToWebview =
   | { type: "imagePreview"; id: string; image: ImagePreview | null }
   /** Subscription limits per provider, from `hermes usage` (the model menu). */
   | { type: "accountUsage"; usage: AccountUsage }
+  /** Models pinned to the top of the model menu (host-persisted, user-wide). */
+  | { type: "favorites"; ids: string[] }
   /** The file you are in, which goes along with the next message (null: none). */
   | { type: "editorContext"; file: EditorChip | null }
   /** Hermes's reasoning effort setting, for the modes pop-up. */
@@ -198,6 +200,8 @@ export type WebviewToHost =
   | { type: "openSession"; sessionId: string }
   | { type: "setModel"; modelId: string }
   | { type: "setMode"; modeId: string }
+  /** The model menu's star: pin or unpin a model (the host stores the list). */
+  | { type: "setFavorites"; ids: string[] }
   /** After a limit: switch to this model and send the failed message again. */
   | { type: "continueWith"; modelId: string }
   | { type: "dismissLimit" }
@@ -405,6 +409,15 @@ export function isWebviewToHost(m: unknown): m is WebviewToHost {
     case "setModel":
     case "continueWith":
       return isId((m as { modelId?: unknown }).modelId);
+    case "setFavorites": {
+      // The host sanitizes again; this only bounds what the webview may send.
+      const ids = (m as { ids?: unknown }).ids;
+      return (
+        Array.isArray(ids) &&
+        ids.length <= 200 &&
+        ids.every((id) => typeof id === "string" && id.length > 0 && id.length <= 256)
+      );
+    }
     case "setMode":
       return isId((m as { modeId?: unknown }).modeId);
     case "permission": {

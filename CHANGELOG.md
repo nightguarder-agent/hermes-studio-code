@@ -1,5 +1,41 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Pin favorite models to the top of the picker.** The model menu has a star on every
+  row and a Favorites-only filter. Pinned models stay in one group above the providers,
+  are saved across windows, and `Alt+Enter` pins the highlighted model.
+- **Start a new chat with a role.** The chevron next to New chat offers Plan / Research,
+  Implement and Review. Each starts a fresh session on the model you are on and puts the
+  role prompt in the composer, keeping any draft you already had.
+
+### Fixed
+
+- **Cutting text in the composer keeps Undo working.** A cut in an editable field is
+  left to the browser instead of being deleted by hand, so Cmd/Ctrl+Z still restores it.
+- **New chat or Restart no longer loses the fresh session on reload.** Backend saves are
+  serialized, so the write that clears the old resume id cannot land after the write that
+  records the new session.
+
+## [0.6.1] - 2026-12-07
+
+Copy from the chat again, keep a chat running across a window reload, and New chat
+where you look for it.
+
+### Fixed
+
+- **Selected text copies to the clipboard again.** A webview can swallow the copy
+  shortcut; the chat now handles Copy and Cut itself, for messages and for the
+  composer.
+- **A chat keeps running when the window reloads.** Hermes now runs behind a small
+  relay process the extension reconnects to, so reloading the window no longer
+  stops the turn; the extension picks the chat up where it was.
+- **New chat is always one click away.** The title-bar `+` is still there, but it
+  moves with the chat and can hide behind an overflow. The chat header now has its
+  own New chat button in every placement, side bar or editor tab.
+
 ## [0.6.0] - 2026-10-14
 
 A warning before you hit a usage limit, and compressed chats that read better.
