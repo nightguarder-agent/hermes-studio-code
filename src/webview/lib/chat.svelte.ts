@@ -400,8 +400,14 @@ class ChatStore {
     post({ type: "draft", text: this.#draft, ...(this.#skill ? { skill: this.#skill } : {}) });
   }
 
-  focusComposer(): void {
-    this.#composer?.focus();
+  /** `atEnd`: put the caret after the text (a preset just filled the draft). */
+  focusComposer(atEnd = false): void {
+    const el = this.#composer;
+    if (!el) return;
+    el.focus();
+    if (atEnd && el instanceof HTMLTextAreaElement) {
+      el.setSelectionRange(el.value.length, el.value.length);
+    }
   }
 
   /** The composer's textarea registers itself so `focusComposer` can reach it

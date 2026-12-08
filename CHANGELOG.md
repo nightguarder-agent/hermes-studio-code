@@ -7,6 +7,9 @@
 - **Pin favorite models to the top of the picker.** The model menu has a star on every
   row and a Favorites-only filter. Pinned models stay in one group above the providers,
   are saved across windows, and `Alt+Enter` pins the highlighted model.
+- **Start a new chat with a role.** The chevron next to New chat offers Plan / Research,
+  Implement and Review. Each starts a fresh session on the model you are on and puts the
+  role prompt in the composer, keeping any draft you already had.
 
 ### Fixed
 
